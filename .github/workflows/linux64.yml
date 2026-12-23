@@ -1,0 +1,90 @@
+# Builds FFmpeg 7.1.6 (tag n7.1.6 of https://github.com/FFmpeg/FFmpeg) as shared GPL libraries for
+# Windows and Linux with the recipe of https://github.com/FFmpeg-Builds/FFmpeg-Builds, taken at the
+# commit its last 7.1 release (2026-07-31, n7.1.5-12) was made with, so every other library keeps its version.
+name: FFmpeg 7.1.6 linux64
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/linux64.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  WIN64_RUN: '51401214490'  # the first run of this workflow built win64; this one builds linux64
+  RECIPE: a99e8230eae00d1cee38f23076a7a1f55cd984e2
+  FFMPEG_TAG: n7.1.6
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux64]
+    steps:
+      - name: Recipe
+        run: |
+          git clone https://github.com/FFmpeg-Builds/FFmpeg-Builds.git recipe
+          git -C recipe checkout --detach "$RECIPE"
+          # nothing is kept between runs: do not spend disk space on a layer cache
+          sed -i '/--cache-to=/d' recipe/makeimage.sh
+          # invisible-mirror.net answers with a web page here; same file from GNU, its SHA-512 is still checked
+          sed -i 's#^CT_NCURSES_MIRRORS=.*#CT_NCURSES_MIRRORS="https://ftp.gnu.org/gnu/ncurses https://ftpmirror.gnu.org/gnu/ncurses"#' recipe/images/base-*/ct-ng-config
+          grep NCURSES_MIRRORS recipe/images/base-linux64/ct-ng-config
+          df -h /
+      - name: Free disk space
+        working-directory: recipe
+        run: |
+          if [ -x util/free_disk_space.sh ]; then ./util/free_disk_space.sh; else
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; fi
+          df -h /
+      - name: Base image and library sources
+        working-directory: recipe
+        run: |
+          export GITHUB_REPOSITORY=btbn/ffmpeg-builds
+          docker build --tag ghcr.io/btbn/ffmpeg-builds/base:latest images/base
+          for try in 1 2 3 4; do ./download.sh && exit 0; sleep $((try * 60)); done; exit 1
+      - name: Toolchain and libraries
+        working-directory: recipe
+        run: |
+          export GITHUB_REPOSITORY=btbn/ffmpeg-builds
+          # finished steps stay in the builder, so another try goes on where a download failed
+          for try in 1 2 3; do ./makeimage.sh "${{ matrix.target }}" gpl-shared 7.1 && ok=1 && break; sleep 120; done
+          df -h / && [ "$ok" = 1 ]
+      - name: FFmpeg
+        working-directory: recipe
+        run: |
+          export GITHUB_REPOSITORY=btbn/ffmpeg-builds GIT_BRANCH_OVERRIDE="$FFMPEG_TAG"
+          ./build.sh "${{ matrix.target }}" gpl-shared 7.1
+          cd artifacts && rm -f ./*.txt && sha256sum ./ffmpeg-* > "${{ matrix.target }}.sha256" && cat ./*.sha256 && ls -la
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: recipe/artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: win64
+          run-id: ${{ env.WIN64_RUN }}
+          github-token: ${{ github.token }}
+          path: out
+      - uses: actions/download-artifact@v7
+        with:
+          merge-multiple: true
+          path: out
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out && sha256sum --check ./*.sha256 && ls -la
+          gh release create "ffmpeg-$FFMPEG_TAG-$GITHUB_RUN_NUMBER" ./* --repo "$GITHUB_REPOSITORY" --title "FFmpeg $FFMPEG_TAG, shared GPL build" \
+            --notes "Source: https://github.com/FFmpeg/FFmpeg/tree/$FFMPEG_TAG, built with https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/$RECIPE (win64 and linux64, gpl-shared, 7.1)."
